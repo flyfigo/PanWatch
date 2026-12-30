@@ -124,6 +124,8 @@ export default function StocksPage() {
   const [quotesLoading, setQuotesLoading] = useState(false)
   // Keyed by `${market}:${symbol}` to avoid cross-market symbol collisions
   const [klineSummaries, setKlineSummaries] = useState<Record<string, KlineSummary>>({})
+  // 缠论四态结论，keyed by `${market}:${symbol}`，异步加载不阻塞表格
+  const [chanlunMap, setChanlunMap] = useState<Record<string, { state: string; support: number | null; resistance: number | null; note: string }>>({})
 
   // Auto-refresh (持久化到 localStorage)
   const [autoRefresh, setAutoRefresh] = useLocalStorage('panwatch_stocks_autoRefresh', false)
@@ -468,6 +470,36 @@ export default function StocksPage() {
     if (!portfolioRaw) return
     setPortfolio(mergePortfolioQuotes(portfolioRaw, applyMarketStatuses(quotes, marketStatus)))
   }, [portfolioRaw, quotes, marketStatus])
+
+  // 缠论结论：持仓变化时批量异步加载
+  const chanlunRequestedRef = useRef<string>('')
+  useEffect(() => {
+    if (!portfolioRaw) return
+    const items: { symbol: string; market: string }[] = []
+    const seen = new Set<string>()
+    for (const account of (portfolioRaw as any).accounts || []) {
+      for (const pos of account.positions || []) {
+        const key = `${pos.market}:${pos.symbol}`
+        if (!seen.has(key)) { seen.add(key); items.push({ symbol: pos.symbol, market: pos.market }) }
+      }
+    }
+    const signature = items.map(i => `${i.market}:${i.symbol}`).sort().join(',')
+    if (!items.length || signature === chanlunRequestedRef.current) return
+    chanlunRequestedRef.current = signature
+    const controller = new AbortController()
+    fetchAPI<any[]>('/klines/chanlun/batch', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+      signal: controller.signal,
+    }).then(data => {
+      const map: Record<string, { state: string; support: number | null; resistance: number | null; note: string }> = {}
+      for (const item of data || []) {
+        if (item?.symbol) map[`${item.market}:${item.symbol}`] = item
+      }
+      setChanlunMap(prev => ({ ...prev, ...map }))
+    }).catch(() => { /* 缠论加载失败不影响持仓表格 */ })
+    return () => controller.abort()
+  }, [portfolioRaw])
 
   // 刷新 K 线摘要（批量接口）；并防止重入
   const refreshKlines = useCallback(async () => {
@@ -1883,6 +1915,7 @@ export default function StocksPage() {
                               <th className="text-right px-4 py-2 text-[11px] font-semibold text-muted-foreground">{stockT('stocksPage.messages.marketValue')}</th>
                               <th className="text-right px-4 py-2 text-[11px] font-semibold text-muted-foreground">{stockT('stocksPage.messages.pnl')}</th>
                               <th className="text-right px-4 py-2 text-[11px] font-semibold text-muted-foreground">{stockT('stocksPage.messages.today')}</th>
+                              <th className="text-center px-4 py-2 text-[11px] font-semibold text-muted-foreground">缠论</th>
                               <th className="text-center px-4 py-2 text-[11px] font-semibold text-muted-foreground">{stockT('stocksPage.messages.style')}</th>
                               <th className="text-left px-4 py-2 text-[11px] font-semibold text-muted-foreground">{stockT('stocksPage.messages.agent')}</th>
                               <th className="text-center px-4 py-2 text-[11px] font-semibold text-muted-foreground">{stockT('stocksPage.messages.actions')}</th>
@@ -1997,6 +2030,23 @@ export default function StocksPage() {
                                         <span className="text-[10px] opacity-70">{pos.daily_pnl_pct != null ? `${pos.daily_pnl_pct >= 0 ? '+' : ''}${pos.daily_pnl_pct.toFixed(2)}%` : ''}</span>
                                       </div>
                                     ) : '—'}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-center">
+                                    {(() => {
+                                      const cl = chanlunMap[`${pos.market}:${pos.symbol}`]
+                                      if (!cl) return <span className="text-[10px] text-muted-foreground/50">…</span>
+                                      const cls = cl.state === '买入候选' ? 'bg-rose-500/10 text-rose-600'
+                                        : cl.state === '卖出减仓' ? 'bg-emerald-500/10 text-emerald-600'
+                                        : cl.state === '持有' ? 'bg-blue-500/10 text-blue-600'
+                                        : 'bg-amber-500/10 text-amber-600'
+                                      const px = cl.support != null ? `撑${cl.support}` : cl.resistance != null ? `压${cl.resistance}` : ''
+                                      return (
+                                        <span title={cl.note} className="inline-flex flex-col items-center gap-0.5">
+                                          <span className={`text-[10px] px-1.5 py-0.5 rounded ${cls}`}>{cl.state}</span>
+                                          {px && <span className="text-[10px] font-mono text-muted-foreground">{px}</span>}
+                                        </span>
+                                      )
+                                    })()}
                                   </td>
                                   <td className="px-4 py-2.5 text-center">
                                     {pos.trading_style ? (

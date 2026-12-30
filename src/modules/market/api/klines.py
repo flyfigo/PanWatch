@@ -1,3 +1,5 @@
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter
 from datetime import datetime
@@ -179,6 +181,65 @@ def get_kline_summary_batch(payload: KlineSummaryBatchRequest):
 
     # 与前端原先的并发上限保持一致，减少批量接口对数据源的瞬时压力。
     keys = [(item.symbol, market) for item, market in zip(payload.items, market_codes)]
+    unique_keys = list(dict.fromkeys(keys))
+    with ThreadPoolExecutor(max_workers=min(5, len(unique_keys))) as executor:
+        futures = {key: executor.submit(load_one, *key) for key in unique_keys}
+        return [futures[key].result() for key in keys]
+
+
+# ===== 缠论四态结论（日线）=====
+_CHANLUN_CACHE: dict[str, tuple[float, dict]] = {}
+_CHANLUN_LOCK = threading.Lock()
+_CHANLUN_TTL = 3600  # 日线结论 1 小时内复用，避免重复拉K线重算
+
+
+def _chanlun_one(symbol: str, market_code: MarketCode) -> dict:
+    from src.modules.market.chanlun import chanlun_verdict
+
+    key = f"{market_code.value}:{symbol}"
+    now = time.time()
+    with _CHANLUN_LOCK:
+        hit = _CHANLUN_CACHE.get(key)
+        if hit and now - hit[0] < _CHANLUN_TTL:
+            return hit[1]
+    klines = KlineCollector(market_code).get_klines(symbol, days=320)
+    bars = _serialize_klines(klines)
+    verdict = chanlun_verdict(bars) if bars else {
+        "state": "等待", "support": None, "resistance": None,
+        "note": "K线数据暂不可用", "asof": None,
+    }
+    result = {"symbol": symbol, "market": market_code.value, **verdict}
+    with _CHANLUN_LOCK:
+        _CHANLUN_CACHE[key] = (now, result)
+    return result
+
+
+@router.get("/{symbol}/chanlun")
+def get_chanlun(symbol: str, market: str = "CN"):
+    """单只标的缠论四态结论 + 关键价位（日线）。"""
+    market_code = _parse_market(require_enabled(active_scope(), market))
+    return _chanlun_one(symbol, market_code)
+
+
+@router.post("/chanlun/batch")
+def get_chanlun_batch(payload: KlineSummaryBatchRequest):
+    """批量缠论结论，供持仓表格异步加载。"""
+    if not payload.items:
+        return []
+    scope = active_scope()
+    keys = [(item.symbol, _parse_market(item.market)) for item in payload.items]
+
+    def load_one(symbol: str, market_code: MarketCode):
+        if not scope.contains(market_code.value):
+            return {"symbol": symbol, "market": market_code.value, "state": "等待",
+                    "support": None, "resistance": None, "note": "市场未启用",
+                    "error_code": "market_disabled"}
+        try:
+            return _chanlun_one(symbol, market_code)
+        except Exception as exc:
+            return {"symbol": symbol, "market": market_code.value, "state": "等待",
+                    "support": None, "resistance": None, "note": f"计算失败: {exc}"}
+
     unique_keys = list(dict.fromkeys(keys))
     with ThreadPoolExecutor(max_workers=min(5, len(unique_keys))) as executor:
         futures = {key: executor.submit(load_one, *key) for key in unique_keys}
