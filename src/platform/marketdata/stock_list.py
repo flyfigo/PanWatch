@@ -338,7 +338,7 @@ def _tencent_search(query: str, limit: int = 20) -> list[dict]:
             response = client.get("https://smartbox.gtimg.cn/s3/",
                                   params={"v": "2", "q": query, "t": "all"})
             response.raise_for_status()
-            text = response.text
+            text = response.text.encode().decode("unicode_escape")
     except Exception as exc:
         logger.warning("Tencent symbol search failed: %s", exc)
         return []
