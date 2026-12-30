@@ -331,6 +331,32 @@ def _realtime_search(query: str, market: str = "", limit: int = 20, *, enabled_i
     return list(results.values())[:limit]
 
 
+def _tencent_search(query: str, limit: int = 20) -> list[dict]:
+    """Fallback symbol search via Tencent smartbox when Eastmoney is unreachable."""
+    try:
+        with httpx.Client(timeout=5) as client:
+            response = client.get("https://smartbox.gtimg.cn/s3/",
+                                  params={"v": "2", "q": query, "t": "all"})
+            response.raise_for_status()
+            text = response.text
+    except Exception as exc:
+        logger.warning("Tencent symbol search failed: %s", exc)
+        return []
+    results = []
+    for entry in text.split('"')[1].split("^") if '"' in text else []:
+        parts = entry.split("~")
+        if len(parts) < 5:
+            continue
+        prefix, code, name, _pinyin, kind = parts[:5]
+        if prefix not in ("sh", "sz", "bj"):
+            continue
+        asset_type = "etf" if kind in ("ETF", "LOF") else "stock"
+        results.append({"symbol": code, "name": name, "market": "CN", "asset_type": asset_type})
+        if len(results) >= limit:
+            break
+    return results
+
+
 def search_stocks(
     query: str, market: str = "", limit: int = 20, *, enabled_ids: Collection[str] | None = None,
 ) -> list[dict]:
@@ -344,6 +370,8 @@ def search_stocks(
     except ValueError:
         codes = {}
     results = _realtime_search(query, market, limit, enabled_ids=markets)
+    if not results and "CN" in markets:
+        results = _tencent_search(query, limit)
     if len(results) >= limit:
         return results[:limit]
 
