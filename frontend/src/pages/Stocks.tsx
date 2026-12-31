@@ -126,6 +126,8 @@ export default function StocksPage() {
   const [klineSummaries, setKlineSummaries] = useState<Record<string, KlineSummary>>({})
   // 缠论四态结论，keyed by `${market}:${symbol}`，异步加载不阻塞表格
   const [chanlunMap, setChanlunMap] = useState<Record<string, { state: string; support: number | null; resistance: number | null; note: string }>>({})
+  const [chanlunFailed, setChanlunFailed] = useState(false)
+  const [chanlunRetryTick, setChanlunRetryTick] = useState(0)
 
   // Auto-refresh (持久化到 localStorage)
   const [autoRefresh, setAutoRefresh] = useLocalStorage('panwatch_stocks_autoRefresh', false)
@@ -486,20 +488,30 @@ export default function StocksPage() {
     const signature = items.map(i => `${i.market}:${i.symbol}`).sort().join(',')
     if (!items.length || signature === chanlunRequestedRef.current) return
     chanlunRequestedRef.current = signature
-    const controller = new AbortController()
+    // 注意：不要随 portfolioRaw 变化 abort——初始加载后汇率/估值刷新会多次
+    // setPortfolioRaw，cleanup abort 会把慢请求（拉320日K）掐掉且不再重试，
+    // 缠论列就永远停在「…」。请求完成前 signature 占位防重复发。
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
     fetchAPI<any[]>('/klines/chanlun/batch', {
       method: 'POST',
       body: JSON.stringify({ items }),
-      signal: controller.signal,
+      timeoutMs: 60_000,
     }).then(data => {
       const map: Record<string, { state: string; support: number | null; resistance: number | null; note: string }> = {}
       for (const item of data || []) {
         if (item?.symbol) map[`${item.market}:${item.symbol}`] = item
       }
+      if (!Object.keys(map).length) throw new Error('缠论接口返回空结果')
+      setChanlunFailed(false)
       setChanlunMap(prev => ({ ...prev, ...map }))
-    }).catch(() => { /* 缠论加载失败不影响持仓表格 */ })
-    return () => controller.abort()
-  }, [portfolioRaw])
+    }).catch(error => {
+      console.error('缠论结论加载失败，10秒后重试:', error)
+      setChanlunFailed(true)
+      if (chanlunRequestedRef.current === signature) chanlunRequestedRef.current = ''
+      retryTimer = setTimeout(() => setChanlunRetryTick(tick => tick + 1), 10_000)
+    })
+    return () => { if (retryTimer) clearTimeout(retryTimer) }
+  }, [portfolioRaw, chanlunRetryTick])
 
   // 刷新 K 线摘要（批量接口）；并防止重入
   const refreshKlines = useCallback(async () => {
@@ -2034,7 +2046,7 @@ export default function StocksPage() {
                                   <td className="px-4 py-2.5 text-center">
                                     {(() => {
                                       const cl = chanlunMap[`${pos.market}:${pos.symbol}`]
-                                      if (!cl) return <span className="text-[10px] text-muted-foreground/50">…</span>
+                                      if (!cl) return <span className="text-[10px] text-muted-foreground/50">{chanlunFailed ? '—' : '…'}</span>
                                       const cls = cl.state === '买入候选' ? 'bg-rose-500/10 text-rose-600'
                                         : cl.state === '卖出减仓' ? 'bg-emerald-500/10 text-emerald-600'
                                         : cl.state === '持有' ? 'bg-blue-500/10 text-blue-600'

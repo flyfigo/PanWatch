@@ -188,9 +188,11 @@ def get_kline_summary_batch(payload: KlineSummaryBatchRequest):
 
 
 # ===== 缠论四态结论（日线）=====
-_CHANLUN_CACHE: dict[str, tuple[float, dict]] = {}
+_CHANLUN_CACHE: dict[str, tuple[float, float, dict]] = {}
 _CHANLUN_LOCK = threading.Lock()
 _CHANLUN_TTL = 3600  # 日线结论 1 小时内复用，避免重复拉K线重算
+_CHANLUN_FAIL_TTL = 60  # 失败只短缓存，避免一次数据源抖动锁死 1 小时
+_CHANLUN_FETCH_TIMEOUT = 25  # 单只拉K线硬超时，防数据源挂死拖住整个请求
 
 
 def _chanlun_one(symbol: str, market_code: MarketCode) -> dict:
@@ -200,17 +202,32 @@ def _chanlun_one(symbol: str, market_code: MarketCode) -> dict:
     now = time.time()
     with _CHANLUN_LOCK:
         hit = _CHANLUN_CACHE.get(key)
-        if hit and now - hit[0] < _CHANLUN_TTL:
-            return hit[1]
-    klines = KlineCollector(market_code).get_klines(symbol, days=320)
-    bars = _serialize_klines(klines)
+        if hit and now - hit[0] < hit[1]:
+            return hit[2]
+    bars: list[dict] = []
+    note = "K线数据暂不可用"
+    try:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(
+                KlineCollector(market_code).get_klines, symbol, days=320
+            )
+            bars = _serialize_klines(future.result(timeout=_CHANLUN_FETCH_TIMEOUT))
+        finally:
+            # wait=False：超时后不陪挂死的取数线程一起等，请求先返回
+            pool.shutdown(wait=False, cancel_futures=True)
+    except TimeoutError:
+        note = "K线拉取超时"
+    except Exception as exc:
+        note = f"K线拉取失败: {exc}"
     verdict = chanlun_verdict(bars) if bars else {
         "state": "等待", "support": None, "resistance": None,
-        "note": "K线数据暂不可用", "asof": None,
+        "note": note, "asof": None,
     }
     result = {"symbol": symbol, "market": market_code.value, **verdict}
+    ttl = _CHANLUN_TTL if bars else _CHANLUN_FAIL_TTL
     with _CHANLUN_LOCK:
-        _CHANLUN_CACHE[key] = (now, result)
+        _CHANLUN_CACHE[key] = (now, ttl, result)
     return result
 
 
