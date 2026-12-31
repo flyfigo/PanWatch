@@ -143,3 +143,15 @@ def mock_signal() -> dict:
         "confidence": 0.85,
         "reason": "趋势向上突破",
     }
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Surface failures as GitHub Actions annotations (log download needs auth)."""
+    for kind in ("failed", "error"):
+        for report in terminalreporter.stats.get(kind, []):
+            detail = ""
+            try:
+                detail = str(report.longrepr).splitlines()[-1][:300]
+            except Exception:
+                pass
+            print(f"::error::{kind.upper()} {report.nodeid} :: {detail}")
