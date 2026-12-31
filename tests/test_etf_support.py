@@ -100,6 +100,7 @@ def test_refresh_retains_failed_etf_catalog_but_removes_delisted_stocks(catalog,
     assert expiry["CN"] - time.time() == pytest.approx(300, abs=2)
     assert expiry["HK"] - time.time() == pytest.approx(stock_list.CACHE_TTL, abs=2)
     monkeypatch.setattr(stock_list, "_realtime_search", lambda *args, **kwargs: [])
+    monkeypatch.setattr(stock_list, "_tencent_search", lambda *args, **kwargs: [])
     assert stock_list.search_stocks("510300", "CN")[0]["asset_type"] == "etf"
 
 
@@ -110,6 +111,9 @@ def test_old_catalog_refreshes_once_and_remains_available_offline(catalog, monke
     calls = []
     monkeypatch.setattr(stock_list, "refresh_stock_list", lambda **kwargs: calls.append(True) or old)
     monkeypatch.setattr(stock_list, "_realtime_search", lambda *args, **kwargs: [])
+    # Tencent fallback is a live network call; without mocking it, CI runners
+    # with direct internet get a real hit and the catalog refresh never runs.
+    monkeypatch.setattr(stock_list, "_tencent_search", lambda *args, **kwargs: [])
     assert stock_list.search_stocks("510300")[0]["asset_type"] == "etf"
     assert calls == [True]
     stock_list._save_cache(old, expiry={code: time.time() + 60 for code in ("CN", "HK", "US")})
